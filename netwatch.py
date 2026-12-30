@@ -17,24 +17,47 @@ FAILED_LOGIN_RE = re.compile(
     re.IGNORECASE,
 )
 
+ACCEPTED_LOGIN_RE = re.compile(
+    r"^(?P<month>[A-Z][a-z]{2})\s+(?P<day>\d{1,2})\s+(?P<time>\d{2}:\d{2}:\d{2}).*?"
+    r"Accepted (?:password|publickey)\s+for\s+(?P<user>\S+)\s+from\s+(?P<ip>(?:\d{1,3}\.){3}\d{1,3})",
+    re.IGNORECASE,
+)
+
 HIGH_RISK_PORTS = {23: "Telnet", 3389: "RDP", 4444: "Metasploit/Reverse Shell", 1337: "C2/Backdoor", 6667: "IRC Botnet"}
 
 
-def _parse_syslog_ts(month: str, day: str, time_str: str, year: int = 2026) -> float:
-    dt = datetime.strptime(f"{year} {month} {int(day):02d} {time_str}", "%Y %b %d %H:%M:%S")
+def _parse_syslog_ts(month: str, day: str, time_str: str, year: int | None = None) -> float:
+    yr = year if year is not None else datetime.now().year
+    dt = datetime.strptime(f"{yr} {month} {int(day):02d} {time_str}", "%Y %b %d %H:%M:%S")
     return dt.timestamp()
 
 
 def analyze_auth_log(
-    log_path: Path, threshold: int = 5, window_seconds: int = 300
+    log_path: Path,
+    threshold: int = 5,
+    window_seconds: int = 300,
+    allowlist_ips: set[str] | None = None,
+    year: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Detect SSH brute-force / credential stuffing bursts in auth logs."""
+    """Detect SSH brute-force bursts (T1110) and brute-force-to-success compromises (T1078)."""
+    allowed = allowlist_ips or set()
     attempts_by_ip: dict[str, list[float]] = defaultdict(list)
+    accepted_by_ip: dict[str, list[tuple[float, str]]] = defaultdict(list)
+
     for line in log_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        m = FAILED_LOGIN_RE.search(line)
-        if m:
-            ts = _parse_syslog_ts(m.group("month"), m.group("day"), m.group("time"))
-            attempts_by_ip[m.group("ip")].append(ts)
+        m_fail = FAILED_LOGIN_RE.search(line)
+        if m_fail:
+            ip = m_fail.group("ip")
+            if ip not in allowed:
+                ts = _parse_syslog_ts(m_fail.group("month"), m_fail.group("day"), m_fail.group("time"), year=year)
+                attempts_by_ip[ip].append(ts)
+            continue
+        m_ok = ACCEPTED_LOGIN_RE.search(line)
+        if m_ok:
+            ip = m_ok.group("ip")
+            if ip not in allowed:
+                ts = _parse_syslog_ts(m_ok.group("month"), m_ok.group("day"), m_ok.group("time"), year=year)
+                accepted_by_ip[ip].append((ts, m_ok.group("user")))
 
     alerts: list[dict[str, Any]] = []
     for ip, times in sorted(attempts_by_ip.items()):
@@ -56,6 +79,21 @@ def analyze_auth_log(
                     "detail": f"{max_burst} failed logins within {window_seconds}s window.",
                 }
             )
+            # Correlate T1110 -> T1078: successful login after repeated failures from same IP
+            for ok_ts, user in accepted_by_ip.get(ip, []):
+                prior_fails = sum(1 for ft in times if 0 <= ok_ts - ft <= window_seconds)
+                if prior_fails >= threshold:
+                    alerts.append(
+                        {
+                            "severity": "CRITICAL",
+                            "rule": "Successful Login After Brute-Force",
+                            "mitre_attack": "T1078 (Valid Accounts) / T1110",
+                            "source_ip": ip,
+                            "user": user,
+                            "prior_failures": prior_fails,
+                            "detail": f"Account '{user}' authenticated from {ip} after {prior_fails} failed attempts within {window_seconds}s.",
+                        }
+                    )
     return alerts
 
 
@@ -63,8 +101,10 @@ def analyze_network_flows(
     csv_path: Path,
     port_scan_threshold: int = 8,
     exfil_bytes_threshold: int = 10_000_000,
+    allowlist_ips: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Analyze CSV network flow / Wireshark exports for scans, C2 ports, and data spikes."""
+    allowed = allowlist_ips or set()
     ports_by_src: dict[str, set[int]] = defaultdict(set)
     c2_hits: dict[tuple[str, int], int] = defaultdict(int)
     exfil_hits: list[dict[str, Any]] = []
@@ -74,7 +114,7 @@ def analyze_network_flows(
         for row in reader:
             src = (row.get("src_ip") or "").strip()
             dst = (row.get("dst_ip") or "").strip()
-            if not src:
+            if not src or src in allowed:
                 continue
             try:
                 dport = int(row.get("dst_port") or 0)
@@ -135,14 +175,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="SOC log and network flow anomaly analyzer")
     parser.add_argument("--auth-log", type=Path)
     parser.add_argument("--flows", type=Path)
+    parser.add_argument("--allowlist", default="", help="Comma-separated trusted IPs to suppress")
     parser.add_argument("--out", type=Path, default=Path("soc_alerts.json"))
     args = parser.parse_args()
 
+    allowlist = {ip.strip() for ip in args.allowlist.split(",") if ip.strip()}
     alerts: list[dict[str, Any]] = []
     if args.auth_log:
-        alerts.extend(analyze_auth_log(args.auth_log))
+        alerts.extend(analyze_auth_log(args.auth_log, allowlist_ips=allowlist))
     if args.flows:
-        alerts.extend(analyze_network_flows(args.flows))
+        alerts.extend(analyze_network_flows(args.flows, allowlist_ips=allowlist))
 
     args.out.write_text(json.dumps({"alert_count": len(alerts), "alerts": alerts}, indent=2), encoding="utf-8")
     print(f"Generated {len(alerts)} SOC alerts -> {args.out}")
